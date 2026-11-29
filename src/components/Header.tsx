@@ -122,7 +122,7 @@ export function Header({
         <div className="relative flex flex-col justify-between gap-5 md:flex-row md:items-end">
           <div>
             <p className="text-xs font-medium uppercase tracking-wider text-emerald-100/90">
-              Total Saldo Global
+              Total Saldo
             </p>
             <p className="tabular-nums mt-1.5 text-3xl font-extrabold tracking-tight sm:text-4xl">
               {formatIDR(totalBalance, privacyMode)}
