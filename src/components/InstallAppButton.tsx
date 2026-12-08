@@ -8,12 +8,14 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 function isRunningStandalone(): boolean {
+  if (typeof window === 'undefined') return false;
   const mqStandalone = window.matchMedia('(display-mode: standalone)').matches;
   const iosStandalone = Boolean((window.navigator as Navigator & { standalone?: boolean }).standalone);
   return mqStandalone || iosStandalone;
 }
 
 function isIosSafari(): boolean {
+  if (typeof window === 'undefined') return false;
   const ua = window.navigator.userAgent;
   const isIos = /iPad|iPhone|iPod/.test(ua);
   const isWebKit = /WebKit/.test(ua);
@@ -21,34 +23,52 @@ function isIosSafari(): boolean {
   return isIos && isWebKit && !isOtherIosBrowser;
 }
 
+// Store level modul agar event beforeinstallprompt tetap tertangkap saat App.tsx masih di fase loading
+let capturedPrompt: BeforeInstallPromptEvent | null = null;
+let appInstalled = isRunningStandalone();
+const listeners = new Set<() => void>();
+
+function notifyListeners() {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (event: Event) => {
+    event.preventDefault();
+    capturedPrompt = event as BeforeInstallPromptEvent;
+    notifyListeners();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    appInstalled = true;
+    capturedPrompt = null;
+    notifyListeners();
+  });
+}
+
 export function InstallAppButton() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState<boolean>(() => isRunningStandalone());
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
+    () => capturedPrompt
+  );
+  const [isInstalled, setIsInstalled] = useState<boolean>(() => appInstalled);
   const [showIosGuide, setShowIosGuide] = useState(false);
 
   const iosSafari = isIosSafari();
 
   useEffect(() => {
-    if (isInstalled) return;
-
-    const onBeforeInstallPrompt = (event: Event) => {
-      event.preventDefault();
-      setDeferredPrompt(event as BeforeInstallPromptEvent);
+    const syncState = () => {
+      setDeferredPrompt(capturedPrompt);
+      setIsInstalled(appInstalled);
     };
 
-    const onAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
-    window.addEventListener('appinstalled', onAppInstalled);
-
+    syncState();
+    listeners.add(syncState);
     return () => {
-      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', onAppInstalled);
+      listeners.delete(syncState);
     };
-  }, [isInstalled]);
+  }, []);
 
   if (isInstalled) {
     return null;
@@ -68,9 +88,12 @@ export function InstallAppButton() {
     await deferredPrompt.prompt();
     const { outcome } = await deferredPrompt.userChoice;
     if (outcome === 'accepted') {
+      appInstalled = true;
       setIsInstalled(true);
     }
+    capturedPrompt = null;
     setDeferredPrompt(null);
+    notifyListeners();
   };
 
   return (
