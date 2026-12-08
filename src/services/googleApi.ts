@@ -1,7 +1,7 @@
+import { refreshAccessToken } from '../lib/auth';
 import type { Category, Transaction } from '../types/finance';
 
 const SPREADSHEET_TITLE = 'Catatan_Keuangan_Pribadi';
-const SCOPE = 'https://www.googleapis.com/auth/drive.file';
 
 let accessToken: string | null = null;
 let tokenExpiresAt = 0;
@@ -10,38 +10,8 @@ let mutationQueue: Promise<unknown> = Promise.resolve();
 
 export class SessionExpiredError extends Error {
   constructor() {
-    super('Sesi Google telah berakhir (batas 1 jam). Klik "Perbarui Sesi Google" untuk melanjutkan.');
+    super('Sesi Google telah berakhir atau dicabut. Silakan masuk kembali.');
     this.name = 'SessionExpiredError';
-  }
-}
-
-interface GisTokenResponse {
-  access_token?: string;
-  expires_in?: number;
-  error?: string;
-  error_description?: string;
-}
-
-interface GisErrorResponse {
-  type: 'popup_failed_to_open' | 'popup_closed' | 'unknown';
-  message?: string;
-}
-
-declare global {
-  interface Window {
-    google?: {
-      accounts: {
-        oauth2: {
-          initTokenClient: (config: {
-            client_id: string;
-            scope: string;
-            callback: (response: GisTokenResponse) => void;
-            error_callback?: (error: GisErrorResponse) => void;
-          }) => { requestAccessToken: (opts?: { prompt?: string }) => void };
-          revoke?: (token: string, done?: () => void) => void;
-        };
-      };
-    };
   }
 }
 
@@ -49,67 +19,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForGoogleGis(timeoutMs = 5000): Promise<void> {
-  const start = Date.now();
-  while (!window.google?.accounts?.oauth2) {
-    if (Date.now() - start > timeoutMs) {
-      throw new Error(
-        'Skrip Google Identity Services gagal dimuat. Periksa koneksi internet atau matikan pemblokir skrip.'
-      );
-    }
-    await sleep(100);
+export function setGoogleSession(token: string | null, expiresAt = 0): void {
+  accessToken = token;
+  tokenExpiresAt = token ? expiresAt : 0;
+  if (!token) {
+    inFlightSpreadsheetPromise = null;
   }
 }
 
-export async function requestGoogleLogin(silentPrompt = false): Promise<string> {
-  const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
-  if (!clientId) {
-    throw new Error('VITE_GOOGLE_CLIENT_ID belum dikonfigurasi pada file .env.local.');
-  }
-
-  await waitForGoogleGis();
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-
-    const tokenClient = window.google!.accounts.oauth2.initTokenClient({
-      client_id: clientId,
-      scope: SCOPE,
-      callback: (response) => {
-        if (settled) return;
-        settled = true;
-        if (response.error || !response.access_token) {
-          reject(
-            new Error(
-              response.error_description || response.error || 'Gagal memperoleh access token Google.'
-            )
-          );
-          return;
-        }
-        accessToken = response.access_token;
-        const lifetimeSec = Number(response.expires_in) || 3599;
-        // Buffer aman 60 detik sebelum token benar-benar kedaluwarsa di sisi server Google
-        tokenExpiresAt = Date.now() + Math.max(60, lifetimeSec - 60) * 1000;
-        resolve(response.access_token);
-      },
-      error_callback: (err) => {
-        if (settled) return;
-        settled = true;
-        if (err.type === 'popup_closed') {
-          reject(new Error('Jendela login Google ditutup sebelum proses selesai.'));
-        } else if (err.type === 'popup_failed_to_open') {
-          reject(new Error('Popup login diblokir browser. Izinkan popup untuk situs ini lalu coba lagi.'));
-        } else {
-          reject(new Error(err.message || 'Terjadi kesalahan autentikasi Google OAuth.'));
-        }
-      },
-    });
-
-    tokenClient.requestAccessToken({ prompt: silentPrompt ? '' : 'consent' });
-  });
-}
-
-export function logoutGoogle(): void {
+export function clearGoogleSession(): void {
   accessToken = null;
   tokenExpiresAt = 0;
   inFlightSpreadsheetPromise = null;
@@ -119,38 +37,64 @@ export function hasActiveSession(): boolean {
   return Boolean(accessToken) && Date.now() < tokenExpiresAt;
 }
 
+async function resolveAccessToken(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && accessToken && Date.now() < tokenExpiresAt - 60_000) {
+    return accessToken;
+  }
+
+  const result = await refreshAccessToken();
+
+  if (result.status === 'authenticated') {
+    accessToken = result.session.accessToken;
+    tokenExpiresAt = result.session.expiresAt;
+    return accessToken;
+  }
+
+  if (result.status === 'unauthenticated') {
+    clearGoogleSession();
+    throw new SessionExpiredError();
+  }
+
+  throw new Error('Koneksi terganggu saat memperbarui sesi Google. Periksa internet lalu coba lagi.');
+}
+
 function enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
   const next = mutationQueue.then(task, task);
   mutationQueue = next.catch(() => undefined);
   return next;
 }
 
-async function apiFetch<T>(url: string, options: RequestInit = {}, retryCount = 0): Promise<T> {
-  if (!accessToken || Date.now() >= tokenExpiresAt) {
-    accessToken = null;
-    tokenExpiresAt = 0;
-    throw new SessionExpiredError();
-  }
+async function apiFetch<T>(
+  url: string,
+  options: RequestInit = {},
+  retryCount = 0,
+  authRetried = false
+): Promise<T> {
+  const token = await resolveAccessToken(false);
 
   const res = await fetch(url, {
     ...options,
     headers: {
-      Authorization: `Bearer ${accessToken}`,
+      Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
       ...(options.headers || {}),
     },
   });
 
+  if (res.status === 401 && !authRetried) {
+    await resolveAccessToken(true);
+    return apiFetch<T>(url, options, retryCount, true);
+  }
+
   if (res.status === 401) {
-    accessToken = null;
-    tokenExpiresAt = 0;
+    clearGoogleSession();
     throw new SessionExpiredError();
   }
 
   // HTTP 429 menjamin permintaan ditolak sebelum dieksekusi; aman untuk exponential backoff
   if (res.status === 429 && retryCount < 2) {
     await sleep((retryCount + 1) * 1200 + Math.random() * 300);
-    return apiFetch<T>(url, options, retryCount + 1);
+    return apiFetch<T>(url, options, retryCount + 1, authRetried);
   }
 
   if (!res.ok) {

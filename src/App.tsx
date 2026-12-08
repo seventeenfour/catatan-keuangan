@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -12,16 +12,18 @@ import {
 import { AnalyticsTab } from './components/AnalyticsTab';
 import { CategoryDataTab } from './components/CategoryDataTab';
 import { Header } from './components/Header';
+import { InstallAppButton } from './components/InstallAppButton';
 import { QuickInputForm } from './components/QuickInputForm';
 import { SummaryTab } from './components/SummaryTab';
+import { useAuth } from './hooks/useAuth';
 import {
   SessionExpiredError,
   addCategory,
   addTransaction,
+  clearGoogleSession,
   fetchFinanceData,
   findOrCreateSpreadsheet,
-  logoutGoogle,
-  requestGoogleLogin,
+  setGoogleSession,
   setTransactionDeleted,
   updateCategory,
   updateTransaction,
@@ -30,7 +32,16 @@ import type { ActiveTab, Category, Transaction } from './types/finance';
 import { formatIDR, getCurrentMonthKey } from './utils/formatters';
 
 export default function App() {
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const {
+    status: authStatus,
+    accessToken,
+    expiresAt,
+    error: authError,
+    isAuthenticated,
+    login,
+    logout,
+  } = useAuth();
+
   const [spreadsheetId, setSpreadsheetId] = useState<string>('');
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -49,6 +60,8 @@ export default function App() {
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [deleteTargetTx, setDeleteTargetTx] = useState<Transaction | null>(null);
 
+  const hasLoadedInitialRef = useRef(false);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     localStorage.setItem('theme', darkMode ? 'dark' : 'light');
@@ -59,6 +72,11 @@ export default function App() {
     const timer = window.setTimeout(() => setToastMsg(null), 3200);
     return () => window.clearTimeout(timer);
   }, [toastMsg]);
+
+  // Sinkronkan access_token dari useAuth ke modul googleApi.ts setiap kali token diperbarui
+  useEffect(() => {
+    setGoogleSession(accessToken, expiresAt ?? 0);
+  }, [accessToken, expiresAt]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -83,8 +101,54 @@ export default function App() {
     }
   }, []);
 
+  // Muat spreadsheet dan data keuangan otomatis satu kali saat sesi autentikasi aktif
+  useEffect(() => {
+    if (!isAuthenticated || !accessToken || hasLoadedInitialRef.current) {
+      return;
+    }
+
+    hasLoadedInitialRef.current = true;
+    setGoogleSession(accessToken, expiresAt ?? 0);
+
+    let cancelled = false;
+
+    const loadInitialData = async () => {
+      setIsSyncing(true);
+      setErrorMsg(null);
+      try {
+        const sheetId = await findOrCreateSpreadsheet();
+        const data = await fetchFinanceData(sheetId);
+        if (cancelled) return;
+        setSpreadsheetId(sheetId);
+        setCategories(data.categories);
+        setTransactions(data.transactions);
+        setSessionExpired(false);
+        showToast('Terhubung ke Google Sheets.');
+      } catch (err) {
+        if (cancelled) return;
+        hasLoadedInitialRef.current = false;
+        if (err instanceof SessionExpiredError) {
+          setSessionExpired(true);
+        } else {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat data Google Sheets.');
+        }
+      } finally {
+        if (!cancelled) {
+          setIsSyncing(false);
+        }
+      }
+    };
+
+    void loadInitialData();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, accessToken, expiresAt, showToast]);
+
   const syncFromSheets = useCallback(
     async (sheetId: string) => {
+      if (!sheetId) return;
       const data = await runApiAction(() => fetchFinanceData(sheetId));
       if (data) {
         setCategories(data.categories);
@@ -98,18 +162,9 @@ export default function App() {
     setIsSyncing(true);
     setErrorMsg(null);
     try {
-      await requestGoogleLogin(false);
-      const sheetId = await findOrCreateSpreadsheet();
-      const data = await fetchFinanceData(sheetId);
-      setSpreadsheetId(sheetId);
-      setCategories(data.categories);
-      setTransactions(data.transactions);
-      setIsAuthenticated(true);
-      setSessionExpired(false);
-      showToast('Terhubung ke Google Sheets.');
+      await login();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.');
-    } finally {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal memulai login Google.');
       setIsSyncing(false);
     }
   };
@@ -118,25 +173,17 @@ export default function App() {
     setIsSyncing(true);
     setErrorMsg(null);
     try {
-      await requestGoogleLogin(true);
-      setSessionExpired(false);
-      showToast('Sesi Google berhasil diperbarui.');
-    } catch {
-      try {
-        await requestGoogleLogin(false);
-        setSessionExpired(false);
-        showToast('Sesi Google berhasil diperbarui.');
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Gagal memperbarui sesi Google.');
-      }
-    } finally {
+      await login();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal memperbarui sesi Google.');
       setIsSyncing(false);
     }
   };
 
-  const handleLogout = () => {
-    logoutGoogle();
-    setIsAuthenticated(false);
+  const handleLogout = async () => {
+    clearGoogleSession();
+    await logout();
+    hasLoadedInitialRef.current = false;
     setSpreadsheetId('');
     setCategories([]);
     setTransactions([]);
@@ -235,6 +282,20 @@ export default function App() {
     return { totalBalance: balance, monthIncome: mIn, monthExpense: mOut };
   }, [activeTransactions]);
 
+  const activeError = errorMsg ?? authError;
+
+  // Layar Pemulihan Sesi (Silent Boot / Callback OAuth)
+  if (authStatus === 'loading') {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-slate-50 px-4 dark:bg-slate-950">
+        <Loader2 className="h-7 w-7 animate-spin text-emerald-600 dark:text-emerald-400" />
+        <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+          Memulihkan sesi Google...
+        </p>
+      </div>
+    );
+  }
+
   // Layar Login Awal
   if (!isAuthenticated) {
     return (
@@ -248,8 +309,8 @@ export default function App() {
             Catatan Keuangan Pribadi
           </h1>
           <p className="mt-2 text-center text-sm text-slate-500 dark:text-slate-400">
-            Arsitektur <em>Serverless</em> langsung ke Google Sheets Anda. Nol server perantara,
-            kendali data 100% di Google Drive pribadi.
+            Arsitektur <em>Serverless</em> langsung ke Google Sheets Anda. Kendali data keuangan
+            100% di Google Drive pribadi.
           </p>
 
           <div className="mt-6 space-y-2.5 rounded-2xl bg-slate-50 p-4 text-xs text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
@@ -257,27 +318,31 @@ export default function App() {
               <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
               <span>
                 Menggunakan izin minimal <code>drive.file</code> (hanya mengakses berkas yang dibuat
-                aplikasi ini) dan token OAuth disimpan murni di RAM browser.
+                aplikasi ini) dengan sesi persisten terenkripsi AES-256-GCM.
               </span>
             </div>
           </div>
 
-          {errorMsg && (
+          {activeError && (
             <div className="mt-4 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/60 dark:text-rose-300">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{errorMsg}</span>
+              <span>{activeError}</span>
             </div>
           )}
 
           <button
             type="button"
-            onClick={handleLogin}
+            onClick={() => void handleLogin()}
             disabled={isSyncing}
             className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-emerald-600 to-indigo-600 px-5 py-3.5 text-sm font-bold text-white shadow-md transition hover:opacity-95 disabled:opacity-60"
           >
             {isSyncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
-            {isSyncing ? 'Menghubungkan ke Google...' : 'Masuk dengan Google'}
+            {isSyncing ? 'Mengalihkan ke Google...' : 'Masuk dengan Google'}
           </button>
+
+          <div className="mt-4 flex justify-center">
+            <InstallAppButton />
+          </div>
         </div>
       </div>
     );
@@ -286,6 +351,10 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 pb-24 dark:bg-slate-950">
       <div className="mx-auto max-w-6xl space-y-6 px-4 py-5 sm:px-6 lg:py-8">
+        <div className="flex justify-end">
+          <InstallAppButton />
+        </div>
+
         <Header
           totalBalance={totalBalance}
           monthIncome={monthIncome}
@@ -297,36 +366,40 @@ export default function App() {
           darkMode={darkMode}
           onToggleDark={() => setDarkMode((d) => !d)}
           isSyncing={isSyncing}
-          onRefresh={() => syncFromSheets(spreadsheetId)}
-          onLogout={handleLogout}
+          onRefresh={() => {
+            void syncFromSheets(spreadsheetId);
+          }}
+          onLogout={() => {
+            void handleLogout();
+          }}
         />
 
-        {/* Banner Pemulihan Sesi Kedaluwarsa 1 Jam */}
+        {/* Banner Pemulihan Sesi Jika Refresh Token Dicabut/Kedaluwarsa */}
         {sessionExpired && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
             <div className="flex items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0" />
               <span>
-                Sesi Google Anda berakhir (batas keamanan 1 jam). Data di layar tetap aman.
+                Sesi Google Anda berakhir atau dicabut. Data di layar tetap aman.
               </span>
             </div>
             <button
               type="button"
-              onClick={handleRenewSession}
+              onClick={() => void handleRenewSession()}
               disabled={isSyncing}
               className="rounded-xl bg-amber-600 px-3.5 py-1.5 font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
             >
-              Perbarui Sesi Google
+              Masuk Ulang Google
             </button>
           </div>
         )}
 
         {/* Banner Error API */}
-        {errorMsg && (
+        {activeError && (
           <div className="flex items-start justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/60 dark:text-rose-300">
             <div className="flex items-start gap-2">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{errorMsg}</span>
+              <span>{activeError}</span>
             </div>
             <button
               type="button"
